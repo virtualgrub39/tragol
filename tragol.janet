@@ -426,9 +426,90 @@
   (each stmt (prog :body)  (annotate-stmt scope stmt))
   prog)
 
-# ------------- REGISTER ALLOCATION ------------- #
+# ------------- CALLING CONVENTION ALLOCATION ------------- #
 
-(defn classify-program [prog] prog)
+(defn eval-in-A? [expr a-var]
+  (case (expr :kind)
+    :num   true
+    :ident (= (expr :value) a-var)
+    :binop (let [op (expr :op)
+                 l  (expr :lhs)
+                 r  (expr :rhs)]
+             (and (or (= op :add) (= op :sub))
+                  (= (r :kind) :num)
+                  (eval-in-A? l a-var)))
+    false))
+
+(defn mark-a-var [expr a-var]
+  (when a-var
+    (case (expr :kind)
+      :ident (when (= (expr :value) a-var)
+               (put expr :in :A))
+      :binop (do (mark-a-var (expr :lhs) a-var)
+                 (mark-a-var (expr :rhs) a-var))
+      nil)))
+
+(defn uses-var? [expr v]
+  (case (expr :kind)
+    :ident (= (expr :value) v)
+    :binop (or (uses-var? (expr :lhs) v) (uses-var? (expr :rhs) v))
+    false))
+
+(defn try-convention-pure [proc]
+  "Convention: <= 1 argument, <= 1 return argument (both of type `byte`), no locals, no temporary variables"
+  (def args    (proc :args))
+  (def returns (proc :returns))
+  (when (> (length args)    1) (break nil))
+  (when (> (length returns) 1) (break nil))
+  (when (not (empty? (proc :locals))) (break nil))
+
+  (when (and (= 1 (length args)) (not= :byte ((args 0) :type))) (break nil))
+  (when (and (= 1 (length returns)) (not= :byte ((returns 0) :type))) (break nil))
+
+  (def ret-name (if (= 1 (length returns)) ((returns 0) :name)))
+  (var a-var    (if (= 1 (length args))    ((args 0) :name)))
+
+  (var ok true)
+  (each stmt (proc :body)
+    (when ok
+      (case (stmt :kind)
+        :set
+        (let [rhs (stmt :rvalue)
+              lv  (stmt :lvalue)]
+          (if (and a-var
+                   (not= a-var (lv :value))
+                   (not (uses-var? rhs a-var)))
+            (set ok false)
+            (if (eval-in-A? rhs a-var)
+              (do (mark-a-var rhs a-var)
+                  (put rhs :in :A)
+                  (put lv  :in :A)
+                  (set a-var (lv :value)))
+              (set ok false))))
+
+        :return
+        (unless (or (nil? ret-name) (= a-var ret-name))
+          (set ok false))
+
+        (errorf "Classifier: unhandled statement %V" (stmt :kind)))))
+  ok)
+
+(defn classify-proc [proc]
+  (if (try-convention-pure proc)
+    (do (put proc :convention :register)
+        (put proc :arg-locations
+             (if (empty? (proc :args))
+               @[]
+               @[@{:loc [:reg :A]}]))
+        (put proc :return-locations
+             (if (empty? (proc :returns))
+               @[]
+               @[@{:loc [:reg :A]}])))
+    (put proc :convention :frame)))
+
+(defn classify-conventions [prog]
+  (each proc (prog :procs) (classify-proc proc))
+  prog)
 
 # ------------- CALL GRAPH ------------- #
 
@@ -528,8 +609,10 @@
   (check-cycles graph)
   (def depths (compute-depths graph main-node))
 
+  (def framed-procs (filter |(not= :register ($ :convention)) (prog :procs)))
+
   (def procs-by-depth @{})
-  (each proc (prog :procs)
+  (each proc framed-procs
     (def depth (depths (proc :name)))
     (unless (get procs-by-depth depth) (put procs-by-depth depth @[]))
     (array/push (procs-by-depth depth) proc))
@@ -566,11 +649,17 @@
 # [:org at] -> * = at
 # [:label lbl] -> lbl
 # [:equ label at] -> label = at
-# [:zp label size] -> label = <allocated address>
 # [:res label size] -> label .fill size
 # [instr :imp] -> instr
 # [instr :imm val] -> instr #val
 # [instr :abs val] -> instr val
+# [instr :abs-y label] -> instr label,y
+# [instr :abs-x label] -> instr label,x
+# [instr :ind-y label] -> instr (label),y
+# [instr :ind-x label] -> instr (label,x)
+
+# TODO: make configurable
+(def tragolptr0 {:name "tragolptr0" :address 0xFB})
 
 (defn trivial? [expr]
   (case (expr :kind)
@@ -579,12 +668,6 @@
     false))
 
 (defn codegen [out & instr] (array/concat out instr))
-
-(defn codegen-decl [equates vars decl]
-  (cond
-    (decl :at) (codegen equates [:equ (decl :label) (decl :at)])
-    (decl :zp) (codegen equates [:zp (decl :label) (decl :size)])
-    (codegen vars [:res (decl :label) (decl :size)])))
 
 (defn decl-operand [decl]
   [:abs (decl :label)])
@@ -598,13 +681,12 @@
 (defn codegen-label [out node]
   (codegen out [:label (node :label)]))
 
-(defn codegen-store [dst oprnd]
-  (codegen dst [:sta ;oprnd]))
+(defn emit-save-expr [out expr]
+  (unless (= :A (expr :in))
+    (codegen out [:sta :abs (get-in expr [:decl :label])])))
 
-(defn codegen-copy-value [out src-operand dst-label size]
-  (for off 0 size
-    (codegen out [:lda ;src-operand])
-    (codegen out [:sta :abs (string dst-label "+" off)])))
+(defn emit-save-slot [out labl]
+  (codegen out [:sta :abs labl]))
 
 (defn codegen-add [out operands]
   (codegen out [:clc :imp])
@@ -618,82 +700,87 @@
   {:add {:gen codegen-add :commutative true}
    :sub {:gen codegen-sub :commutative false}})
 
-(var codegen-expr nil)
+(var emit-expr-value nil)
 
-(defn codegen-expr-binop [out expr]
+(defn emit-expr-value-binop [out expr]
   (def op (binops (expr :op)))
   (def lhs (expr :lhs))
   (def rhs (expr :rhs))
 
   (cond
     (trivial? rhs)
-    (do (codegen-expr out lhs) # ex. (b * c) + a
+    (do (emit-expr-value out lhs) # ex. (b * c) + a
         ((op :gen) out (operand rhs)))
 
     (and (op :commutative) (trivial? lhs)) # ex. a + (b * c)
-    (do (codegen-expr out rhs) # swap sides
+    (do (emit-expr-value out rhs) # swap sides
         ((op :gen) out (operand lhs)))
 
     (errorf "Expression too complex; split it into two statements pls")))
 
-(defn codegen-deref-read [out expr]
+(defn emit-load-deref [out expr]
   (def decl ((expr :what) :decl))
   (def idx (expr :idx))
 
   (case (decl :kind)
     :array
     (do
-      (codegen-expr out idx)
+      (emit-expr-value out idx)
       (codegen out [:tay :imp])
       (codegen out [:lda :abs-y (decl :label)]))
     :var
     (do
-      (codegen-expr out idx)
+      (emit-expr-value out idx)
       (codegen out [:tay :imp])
       (codegen out [:lda :abs   (decl :label)])
-      (codegen out [:sta :abs   "tragolptr0"])
+      (codegen out [:sta :abs (tragolptr0 :name)])
       (codegen out [:lda :abs   (string (decl :label) "+1")])
-      (codegen out [:sta :abs   "tragolptr0+1"])
-      (codegen out [:lda :ind-y "tragolptr0"]))))
+      (codegen out [:sta :abs (string (tragolptr0 :name) "+1")])
+      (codegen out [:lda :ind-y (tragolptr0 :name)])
+      )))
 
-(defn codegen-deref-store [out lvalue]
+(defn emit-store-deref [out lvalue]
   (def decl ((lvalue :what) :decl))
   (def idx  (lvalue :idx))
 
   (case (decl :kind)
     :array
     (do
-      (codegen-expr out idx)
+      (emit-expr-value out idx)
       (codegen out [:tay :imp])
       (codegen out [:pla :imp])
       (codegen out [:sta :abs-y (decl :label)]))
 
     :var
     (do
-      (codegen-expr out idx)
+      (emit-expr-value out idx)
       (codegen out [:tay :imp])
       (codegen out [:lda :abs   (decl :label)])
-      (codegen out [:sta :abs   "tragolptr0"])
+      (codegen out [:sta :abs (tragolptr0 :name)])
       (codegen out [:lda :abs   (string (decl :label) "+1")])
-      (codegen out [:sta :abs   "tragolptr0+1"])
+      (codegen out [:sta :abs (string (tragolptr0 :name) "+1")])
       (codegen out [:pla :imp])
-      (codegen out [:sta :ind-y "tragolptr0"]))
+      (codegen out [:sta :ind-y (tragolptr0 :name)])
+      )
 
     (errorf "Cannot store to deref of kind %V" (decl :kind))))
 
-(set codegen-expr
+(set emit-expr-value 
      (fn [out expr]
-       (cond
-         (trivial? expr)
-         (codegen out [:lda ;(operand expr)])
+       (case (expr :kind)
+         :ident (let [decl (expr :decl)]
+                  (unless (= :A (expr :in))
+                    (codegen out [:lda ;(operand expr)])))
+         :num (unless (= :A (expr :in))
+                (codegen out [:lda ;(operand expr)]))
 
-         (= (expr :kind) :binop)
-         (codegen-expr-binop out expr)
+         :binop
+         (emit-expr-value-binop out expr)
 
-         (= (expr :kind) :deref-ident)
-         (codegen-deref-read out expr)
+         :deref-ident
+         (emit-load-deref out expr)
 
-         (= (expr :kind) :addrof)
+         :addrof
          (errorf "& is only supported for right-hand-side of `set` (for now?)")
 
          (errorf "Cannot generate expression `%q`" (expr :kind)))))
@@ -710,27 +797,34 @@
       (codegen out [:lda :abs (string src "+1")])
       (codegen out [:sta :abs (string dst "+1")]))
     (do
-      (codegen-expr out arg)
-      (codegen-store out (decl-operand arg-decl)))))
+      (emit-expr-value out arg)
+      (emit-save-slot out (arg-decl :label)))))
 
 (defn codegen-stmt-call [out stmt]
   (def callee (get-in stmt [:target :decl]))
-  (for i 0 (length (stmt :args))
-    (codegen-arg out ((stmt :args) i) ((callee :args) i)))
-  (codegen out [:jsr :abs (callee :label)])
-  (for i 0 (length (stmt :into))
-    (let [dst ((stmt :into) i)
-          ret ((callee :returns) i)]
-      (case (ret :type)
-        :address
-        (do
-          (codegen out [:lda :abs (ret :label)])
-          (codegen out [:sta :abs (get-in dst [:decl :label])])
-          (codegen out [:lda :abs (string (ret :label) "+1")])
-          (codegen out [:sta :abs (string (get-in dst [:decl :label]) "+1")]))
-        (do
-          (codegen out [:lda :abs (ret :label)])
-          (codegen-store out (operand dst)))))))
+  (case (callee :convention)
+    :register
+    (do
+      (each arg (stmt :args)
+        (emit-expr-value out arg))
+      (codegen out [:jsr :abs (callee :label)])
+      (each dst (stmt :into)
+        (emit-save-expr out dst)))
+    :frame
+    (do
+      (for i 0 (length (stmt :args))
+        (codegen-arg out ((stmt :args) i) ((callee :args) i)))
+      (codegen out [:jsr :abs (callee :label)])
+      (for i 0 (length (stmt :into))
+        (let [dst ((stmt :into) i)
+              ret ((callee :returns) i)]
+          (case (ret :type)
+            :address (do (codegen out [:lda :abs (ret :label)])
+                         (codegen out [:sta :abs (get-in dst [:decl :label])])
+                         (codegen out [:lda :abs (string (ret :label) "+1")])
+                         (codegen out [:sta :abs (string (get-in dst [:decl :label]) "+1")]))
+            (do (codegen out [:lda :abs (ret :label)])
+                (emit-save-expr out dst))))))))
 
 (defn codegen-stmt-set [out stmt]
   (def lvalue (stmt :lvalue))
@@ -748,13 +842,13 @@
       (codegen out [:sta :abs (string dst-label "+1")]))
 
     (= (lvalue :kind) :ident)
-    (do (codegen-expr out rvalue)
-        (codegen-store out (operand lvalue)))
+    (do (emit-expr-value out rvalue)
+        (emit-save-expr out lvalue))
 
     (= (lvalue :kind) :deref-ident)
-    (do (codegen-expr out rvalue)
+    (do (emit-expr-value out rvalue)
         (codegen out [:pha :imp])
-        (codegen-deref-store out lvalue))
+        (emit-store-deref out lvalue))
 
     (errorf "Cannot assign to `%q`" lvalue)))
 
@@ -777,7 +871,7 @@
   (def vars        @[]) # variables: label .fill size
   (def fixed-procs @[]) # `proc` with `at`
 
-  (codegen equates [:equ "tragolptr0"   0xFB]) # TODO: configurable
+  (codegen equates [:equ (tragolptr0 :name) (tragolptr0 :address)])
 
   (each decl (prog :globals)
     (if (decl :at)
@@ -833,7 +927,7 @@
 
   (def passed-around   # all info codegen could ever need
     (allocate-program  # compute frames and allocate labels
-     (classify-program # assign registers, clobber tables, etc.
+     (classify-conventions # assign calling conventions
       (annotate-program program)))) # typecheck, link declarations
   (def ir (codegen-program passed-around))  # emit a flat internal representation
   (each item ir (emit-item item)))  # emit 64tass 6502 assembly
@@ -892,3 +986,12 @@ end program;
                      :args @[@{:kind :ident :value "buffer_ptr"}
                              @{:kind :ident :value "i"}]
                      :into @[@{:kind :ident :value "i"}]}]})
+
+# TODO: fix codegen: it's a mess:
+#     - split codegen for proc between conventions
+#       some code will be duplicated, but it over all will be much more readable
+# TODO: complete the `pure` convention: `call` statement
+# TODO: inter-convention glue
+# TODO: `pure+y` convention
+# TODO: flow control statements
+# TODO: body-less procedure declaration statements

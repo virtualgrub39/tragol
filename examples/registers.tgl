@@ -1,0 +1,8 @@
+program registers is
+    proc trivial1 (x: byte) returns (y: byte) is begin
+        set y = x + 5;
+        set y = y - 3;
+        return;
+    end proc;
+begin
+end program;
