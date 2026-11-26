@@ -14,7 +14,8 @@
    "byte"    :kw-byte    "address" :kw-address
    "program" :kw-program "at"     :kw-at
    "into"    :kw-into    "call"   :kw-call
-   "return"  :kw-return   "of"    :kw-of})
+   "return"  :kw-return   "of"    :kw-of
+   "extern"  :kw-extern})
 
 (def- punct-strings (sort-by |(- (length $)) (keys trivial-toks)))
 
@@ -76,18 +77,24 @@
   (expect :right-paren)
   items)
 
-(defn- parse-typed-name []
-  (def name (expect-name))
-  (expect :colon)
-  # (def typ (expect-type))
+(defn- parse-type []
   (cond
     (at? :num)
     (let [len (expect-num)
           _ (expect :kw-of)
           typ (expect-type)]
-      @{:kind :array :name name :length len :type typ})
+      @{:kind :array :length len :type typ})
+    (accept :kw-extern)
+    (let [typ (parse-type)]
+         (put typ :extern true))
     (let [typ (expect-type)]
-          @{:kind :var :name name :type typ})))
+      @{:kind :var :type typ})))
+
+(defn- parse-typed-name []
+  (def name (expect-name))
+  (expect :colon)
+  (def typ (parse-type))
+  (put typ :name name))
 
 (defn- parse-var-decl []
   (def v (parse-typed-name))
@@ -185,14 +192,22 @@
                  (parse-list parse-typed-name :semicolon) @[]))
   (def addr (when (accept :kw-at) (expect-num)))
   (expect :kw-is)
-  (def locals (parse-var-decls))
-  (expect :kw-begin)
-  (def body (parse-stmts))
-  (expect :kw-end)
-  (expect :kw-proc)
+
+  (var decl @{:kind :proc :name name :at addr :args args :returns returns})
+
+  (if-not (accept :kw-extern)
+    (do (def locals (parse-var-decls))
+        (expect :kw-begin)
+        (def body (parse-stmts))
+        (expect :kw-end)
+        (expect :kw-proc)
+
+        (put decl :locals locals)
+        (put decl :body body))
+    (put decl :extern true))
+
   (expect :semicolon)
-  @{:kind :proc :name name :at addr :args args
-    :locals locals :returns returns :body body})
+  decl)
 
 (defn- parse-decls []                # program level: vars and procs mixed
   (def globals @[])
@@ -410,10 +425,19 @@
 
   (def scope (new-scope parent))
 
+  (when (some |($ :extern) (proc :args))
+    (errorf "Procedure arguments cannot be `extern`"))
   (declare-all scope (proc :args))
-  (declare-all scope (proc :locals))
+
+  (when (some |($ :extern) (proc :returns))
+    (errorf "Procedure returns cannot be `extern`"))
   (declare-all scope (proc :returns))
-  (each stmt (proc :body) (annotate-stmt scope stmt)))
+
+  (unless (proc :extern)
+    (when (some |($ :extern) (proc :locals))
+      (errorf "Procedure locals cannot be `extern`"))
+    (declare-all scope (proc :locals))
+    (each stmt (proc :body) (annotate-stmt scope stmt))))
 
 (defn annotate-program [prog]
   (assert (= (prog :kind) :program))
@@ -495,7 +519,11 @@
   ok)
 
 (defn classify-proc [proc]
-  (if (try-convention-pure proc)
+  (cond
+    (proc :extern)
+    (put proc :convention :raw) # TODO: a better default mayhaps?
+
+    (try-convention-pure proc)
     (do (put proc :convention :register)
         (put proc :arg-locations
              (if (empty? (proc :args))
@@ -505,6 +533,7 @@
              (if (empty? (proc :returns))
                @[]
                @[@{:loc [:reg :A]}])))
+
     (put proc :convention :frame)))
 
 (defn classify-conventions [prog]
@@ -530,7 +559,7 @@
 
   (scan-body main-node (prog :body))
   (each proc (prog :procs)
-    (scan-body (proc :name) (proc :body)))
+    (unless (proc :extern) (scan-body (proc :name) (proc :body))))
 
   graph)
 
@@ -580,7 +609,10 @@
 # ------------- LABELING AND ADDRESSING ------------- #
 
 (defn proc-all-vars [proc]
-  (array/concat @[] (proc :args) (proc :returns) (proc :locals)))
+  (def res (array/concat @[] (proc :args) (proc :returns)))
+  (if (proc :locals)
+    (array/concat res (proc :locals))
+    res))
 
 (defn proc-frame-size [proc]
   (var n 0)
@@ -609,7 +641,7 @@
   (check-cycles graph)
   (def depths (compute-depths graph main-node))
 
-  (def framed-procs (filter |(not= :register ($ :convention)) (prog :procs)))
+  (def framed-procs (filter |(= :frame ($ :convention)) (prog :procs)))
 
   (def procs-by-depth @{})
   (each proc framed-procs
@@ -737,7 +769,8 @@
       (codegen out [:lda :abs   (string (decl :label) "+1")])
       (codegen out [:sta :abs (string (tragolptr0 :name) "+1")])
       (codegen out [:lda :ind-y (tragolptr0 :name)])
-      )))
+      )
+    (errorf "Unknown declaration kind `%V`" (decl :kind))))
 
 (defn emit-store-deref [out lvalue]
   (def decl ((lvalue :what) :decl))
@@ -765,7 +798,7 @@
 
     (errorf "Cannot store to deref of kind %V" (decl :kind))))
 
-(set emit-expr-value 
+(set emit-expr-value
      (fn [out expr]
        (case (expr :kind)
          :ident (let [decl (expr :decl)]
@@ -802,15 +835,15 @@
 
 (defn codegen-stmt-call [out stmt]
   (def callee (get-in stmt [:target :decl]))
-  (case (callee :convention)
-    :register
+  (cond
+    (= :register (callee :convention))
     (do
       (each arg (stmt :args)
         (emit-expr-value out arg))
       (codegen out [:jsr :abs (callee :label)])
       (each dst (stmt :into)
         (emit-save-expr out dst)))
-    :frame
+    (has-value? [:register :raw] (callee :convention))
     (do
       (for i 0 (length (stmt :args))
         (codegen-arg out ((stmt :args) i) ((callee :args) i)))
@@ -824,7 +857,8 @@
                          (codegen out [:lda :abs (string (ret :label) "+1")])
                          (codegen out [:sta :abs (string (get-in dst [:decl :label]) "+1")]))
             (do (codegen out [:lda :abs (ret :label)])
-                (emit-save-expr out dst))))))))
+                (emit-save-expr out dst))))))
+    (errorf "Unknown calling convention: `%V`" (callee :convention))))
 
 (defn codegen-stmt-set [out stmt]
   (def lvalue (stmt :lvalue))
@@ -860,9 +894,10 @@
     (errorf "Cannot generate statement `%V`" (stmt :kind))))
 
 (defn codegen-proc [out proc]
-  (when-let [at (proc :at)] (codegen out [:org at]))
-  (codegen-label out proc)
-  (each stmt (proc :body) (codegen-stmt out stmt)))
+  (unless (proc :extern)
+    (when-let [at (proc :at)] (codegen out [:org at]))
+    (codegen-label out proc)
+    (each stmt (proc :body) (codegen-stmt out stmt))))
 
 (defn codegen-program [prog]
   (def equates     @[]) # constants: label = value
@@ -874,9 +909,10 @@
   (codegen equates [:equ (tragolptr0 :name) (tragolptr0 :address)])
 
   (each decl (prog :globals)
-    (if (decl :at)
-      (codegen equates [:equ (decl :label) (decl :at)])
-      (codegen vars    [:res (decl :label) (decl :size)])))
+    (unless (decl :extern)
+      (if (decl :at)
+        (codegen equates [:equ (decl :label) (decl :at)])
+        (codegen vars    [:res (decl :label) (decl :size)]))))
 
   (each proc (prog :procs)
     (each decl (proc-all-vars proc)
@@ -994,4 +1030,3 @@ end program;
 # TODO: inter-convention glue
 # TODO: `pure+y` convention
 # TODO: flow control statements
-# TODO: body-less procedure declaration statements

@@ -1,0 +1,12 @@
+program raw_decl is
+    foo: extern byte;
+    proc bar (a: byte) returns (b: byte) is extern; -- calling convention: raw labels (for now)
+    proc baz (c: byte) returns (d: byte) is
+    begin
+        set d = c + 1;
+        return;
+    end proc;
+begin
+    call bar (69) into (foo);
+    return;
+end program;
