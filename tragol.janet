@@ -271,6 +271,8 @@
 (defn declare-all [scope decls]
   (each decl decls (declare scope decl)))
 
+(var expect-expr-type nil)
+
 (defn infer-expr-type [scope expr]
   (case (expr :kind)
     :ident
@@ -306,7 +308,7 @@
           (unless (((type-info :byte) :fits?) (idx :value))
             (errorf "Array index %d doesn't fit in :byte" (idx :value)))
           (put idx :type :byte))
-        (let [idx-type (infer-expr-type scope idx)]
+        (let [idx-type (expect-expr-type scope idx :byte)]
           (unless (= :byte idx-type)
             (errorf "Array index must be :byte, got %V" idx-type))))
       (case (decl :kind)
@@ -333,9 +335,17 @@
 
     (errorf "Cannot infer type of expression `%q`" expr)))
 
-(var expect-binop-type nil)
+(def- typed-binops {:add true :sub true})  # ops that codegen actually supports
 
-(defn expect-expr-type [scope expr expected-type]
+(defn expect-binop-type [scope expr expected-type]
+  (unless (typed-binops (expr :op))
+    (errorf "Operator %V is not supported yet" (expr :op)))
+  (expect-expr-type scope (expr :lhs) expected-type)
+  (expect-expr-type scope (expr :rhs) expected-type)
+  (put expr :type expected-type)
+  expected-type)
+
+(set expect-expr-type (fn [scope expr expected-type]
   (case (expr :kind)
     :ident
     (let [actual-type (infer-expr-type scope expr)]
@@ -367,18 +377,7 @@
         (errorf "Type missmatch: expected %V, got %V" expected-type actual-type))
       actual-type)
 
-    (errorf "Cannot type-check expression `%q`" expr)))
-
-(def- typed-binops {:add true :sub true})  # ops that codegen actually supports
-
-(set expect-binop-type
-     (fn [scope expr expected-type]
-       (unless (typed-binops (expr :op))
-         (errorf "Operator %V is not supported yet" (expr :op)))
-       (expect-expr-type scope (expr :lhs) expected-type)
-       (expect-expr-type scope (expr :rhs) expected-type)
-       (put expr :type expected-type)
-       expected-type))
+    (errorf "Cannot type-check expression `%q`" expr))))
 
 (defn verify-arity [what name expected got]
   (unless (= (length expected) (length got))
@@ -693,6 +692,9 @@
 # TODO: make configurable
 (def tragolptr0 {:name "tragolptr0" :address 0xFB})
 
+(defn hi [labl] (string labl "+1"))
+(defn label-of [e] (get-in e [:decl :label]))
+
 (defn trivial? [expr]
   (case (expr :kind)
     :num true
@@ -700,6 +702,10 @@
     false))
 
 (defn codegen [out & instr] (array/concat out instr))
+
+(defn emit-copy16 [out src dst]
+  (codegen out [:lda :abs src]      [:sta :abs dst]
+               [:lda :abs (hi src)] [:sta :abs (hi dst)]))
 
 (defn decl-operand [decl]
   [:abs (decl :label)])
@@ -750,60 +756,48 @@
 
     (errorf "Expression too complex; split it into two statements pls")))
 
-(defn emit-load-deref [out expr]
+(defn emit-deref-setup [out expr]
   (def decl ((expr :what) :decl))
-  (def idx (expr :idx))
+  (if (trivial? (expr :idx))
+    (codegen out [:ldy ;(operand (expr :idx))])
+    (do (emit-expr-value out (expr :idx)) (codegen out [:tay :imp])))
+  (when (= :var (decl :kind))
+    (emit-copy16 out (decl :label) (tragolptr0 :name)))
+  decl)
 
+(defn deref-operand [decl]
   (case (decl :kind)
-    :array
-    (do
-      (emit-expr-value out idx)
-      (codegen out [:tay :imp])
-      (codegen out [:lda :abs-y (decl :label)]))
-    :var
-    (do
-      (emit-expr-value out idx)
-      (codegen out [:tay :imp])
-      (codegen out [:lda :abs   (decl :label)])
-      (codegen out [:sta :abs (tragolptr0 :name)])
-      (codegen out [:lda :abs   (string (decl :label) "+1")])
-      (codegen out [:sta :abs (string (tragolptr0 :name) "+1")])
-      (codegen out [:lda :ind-y (tragolptr0 :name)])
-      )
-    (errorf "Unknown declaration kind `%V`" (decl :kind))))
+    :array [:abs-y (decl :label)]
+    :var [:ind-y (tragolptr0 :name)]
+    (errorf "Cannot dereference declaration of kind %V" (decl :kind))))
 
-(defn emit-store-deref [out lvalue]
+(defn emit-load-deref [out expr]
+  (codegen out [:lda ;(deref-operand (emit-deref-setup out expr))]))
+
+(defn emit-store-deref [out lvalue rvalue]
   (def decl ((lvalue :what) :decl))
-  (def idx  (lvalue :idx))
-
-  (case (decl :kind)
-    :array
-    (do
-      (emit-expr-value out idx)
-      (codegen out [:tay :imp])
-      (codegen out [:pla :imp])
-      (codegen out [:sta :abs-y (decl :label)]))
-
-    :var
-    (do
-      (emit-expr-value out idx)
-      (codegen out [:tay :imp])
-      (codegen out [:lda :abs   (decl :label)])
-      (codegen out [:sta :abs (tragolptr0 :name)])
-      (codegen out [:lda :abs   (string (decl :label) "+1")])
-      (codegen out [:sta :abs (string (tragolptr0 :name) "+1")])
-      (codegen out [:pla :imp])
-      (codegen out [:sta :ind-y (tragolptr0 :name)])
-      )
-
-    (errorf "Cannot store to deref of kind %V" (decl :kind))))
+  (def idx (lvalue :idx))
+  (emit-expr-value out rvalue)
+  (cond
+    (and (= :array (decl :kind)) (trivial? idx))
+    (codegen out [:ldy ;(operand idx)] [:sta :abs-y (decl :label)])
+    
+    (trivial? rvalue) # doesn't need stack
+    (do (emit-deref-setup out lvalue)
+        (emit-expr-value out rvalue)
+        (codegen out [:sta ;(deref-operand decl)]))
+    
+    (do (codegen out [:pha :imp])
+        (emit-deref-setup out lvalue)
+        (codegen out [:pla :imp])
+        (codegen out [:sta ;(deref-operand decl)]))))
 
 (set emit-expr-value
      (fn [out expr]
        (case (expr :kind)
-         :ident (let [decl (expr :decl)]
-                  (unless (= :A (expr :in))
-                    (codegen out [:lda ;(operand expr)])))
+         # TODO: join using `trivial?`
+         :ident (unless (= :A (expr :in))
+                  (codegen out [:lda ;(operand expr)]))
          :num (unless (= :A (expr :in))
                 (codegen out [:lda ;(operand expr)]))
 
@@ -820,45 +814,59 @@
 
 (defn codegen-stmt-return [out stmt] (codegen out [:rts :imp]))
 
-(defn codegen-arg [out arg arg-decl]
-  (case (arg-decl :type)
-    :address
-    (let [src (get-in arg [:decl :label])
-          dst (arg-decl :label)]
-      (codegen out [:lda :abs src])
-      (codegen out [:sta :abs dst])
-      (codegen out [:lda :abs (string src "+1")])
-      (codegen out [:sta :abs (string dst "+1")]))
-    (do
-      (emit-expr-value out arg)
-      (emit-save-slot out (arg-decl :label)))))
+(defn emit-store-imm16 [out v dst]
+  (codegen out [:lda :imm (string "<" v)] [:sta :abs dst]
+               [:lda :imm (string ">" v)] [:sta :abs (hi dst)]))
+
+(defn emit-store-address [out expr dst]
+  (case (expr :kind)
+    :ident  (emit-copy16 out (label-of expr) dst)
+    :addrof (emit-store-imm16 out (label-of (expr :what)) dst)
+    :num    (emit-store-imm16 out (expr :value) dst)
+    (errorf "Cannot use `%q` as an expression of type `address`" (expr :kind))))
+
+(defn codegen-arg [out arg param]
+  (case (param :type)
+    :address (emit-store-address out arg (param :label))
+    :byte (do (emit-expr-value out arg)
+              (emit-save-slot out (param :label)))
+    (errorf "Unknown type `%V`" (param :type))))
+
+(defn register-pass-args [out stmt callee]
+  (assert (<= (length (stmt :args)) 1))
+  (each arg (stmt :args)
+    (emit-expr-value out arg)))
+
+(defn register-take-returns [out stmt callee]
+  (each dst (stmt :into)
+    (emit-save-expr out dst)))
+
+(defn slot-pass-args [out stmt callee]
+  (for i 0 (length (stmt :args))
+    (codegen-arg out ((stmt :args) i) ((callee :args) i))))
+
+(defn slot-take-returns [out stmt callee]
+  (for i 0 (length (stmt :into))
+    (let [dst ((stmt :into) i)
+          ret ((callee :returns) i)]
+      (case (ret :type)
+        :address
+        (do (emit-copy16 out (ret :label) (get-in dst [:decl :label])))
+        (do (codegen out [:lda :abs (ret :label)])
+            (emit-save-expr out dst))))))
+
+(def conventions
+  {:register {:pass-args register-pass-args :take-returns register-take-returns}
+   :frame    {:pass-args slot-pass-args     :take-returns slot-take-returns}
+   :raw      {:pass-args slot-pass-args     :take-returns slot-take-returns}})
 
 (defn codegen-stmt-call [out stmt]
   (def callee (get-in stmt [:target :decl]))
-  (cond
-    (= :register (callee :convention))
-    (do
-      (each arg (stmt :args)
-        (emit-expr-value out arg))
-      (codegen out [:jsr :abs (callee :label)])
-      (each dst (stmt :into)
-        (emit-save-expr out dst)))
-    (has-value? [:register :raw] (callee :convention))
-    (do
-      (for i 0 (length (stmt :args))
-        (codegen-arg out ((stmt :args) i) ((callee :args) i)))
-      (codegen out [:jsr :abs (callee :label)])
-      (for i 0 (length (stmt :into))
-        (let [dst ((stmt :into) i)
-              ret ((callee :returns) i)]
-          (case (ret :type)
-            :address (do (codegen out [:lda :abs (ret :label)])
-                         (codegen out [:sta :abs (get-in dst [:decl :label])])
-                         (codegen out [:lda :abs (string (ret :label) "+1")])
-                         (codegen out [:sta :abs (string (get-in dst [:decl :label]) "+1")]))
-            (do (codegen out [:lda :abs (ret :label)])
-                (emit-save-expr out dst))))))
-    (errorf "Unknown calling convention: `%V`" (callee :convention))))
+  (def cc (or (conventions (callee :convention))
+              (errorf "Unknown calling convention: `%V`" (callee :convention))))
+  ((cc :pass-args) out stmt callee)
+  (codegen out [:jsr :abs (callee :label)])
+  ((cc :take-returns) out stmt callee))
 
 (defn codegen-stmt-set [out stmt]
   (def lvalue (stmt :lvalue))
@@ -866,23 +874,15 @@
 
   (cond
     (and (= (lvalue :kind) :ident)
-         (= (rvalue :kind) :addrof))
-    (let [src-decl  ((rvalue :what) :decl)
-          src-label (src-decl :label)
-          dst-label (get-in lvalue [:decl :label])]
-      (codegen out [:lda :imm (string "<" src-label)])
-      (codegen out [:sta :abs dst-label])
-      (codegen out [:lda :imm (string ">" src-label)])
-      (codegen out [:sta :abs (string dst-label "+1")]))
+         (= :address (get-in lvalue [:decl :type])))
+    (emit-store-address out rvalue (label-of lvalue))
 
     (= (lvalue :kind) :ident)
     (do (emit-expr-value out rvalue)
         (emit-save-expr out lvalue))
 
     (= (lvalue :kind) :deref-ident)
-    (do (emit-expr-value out rvalue)
-        (codegen out [:pha :imp])
-        (emit-store-deref out lvalue))
+    (emit-store-deref out lvalue rvalue)
 
     (errorf "Cannot assign to `%q`" lvalue)))
 
@@ -1023,9 +1023,6 @@ end program;
                              @{:kind :ident :value "i"}]
                      :into @[@{:kind :ident :value "i"}]}]})
 
-# TODO: fix codegen: it's a mess:
-#     - split codegen for proc between conventions
-#       some code will be duplicated, but it over all will be much more readable
 # TODO: complete the `pure` convention: `call` statement
 # TODO: inter-convention glue
 # TODO: `pure+y` convention

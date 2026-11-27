@@ -13,6 +13,7 @@ begin
     set i = 3;
 
     set buffer[i] = 69;
+    set buffer_ptr[i+1] = 5;
 
     call stuff (buffer_ptr, i) into (i);
 end program;
