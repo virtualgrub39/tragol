@@ -1,0 +1,20 @@
+program ifs is
+    proc readc returns (c: byte) is extern;
+    proc putc (c: byte) is extern;
+
+    i: byte;
+begin
+    loop
+        call readc into (i);
+        if i = 13 \/ i = 10 then
+            call putc (88);
+        elsif i = 0 then
+            break;
+        else
+            call putc (79);
+        end if;
+    end loop;
+
+    call putc (2);
+    return;
+end program;

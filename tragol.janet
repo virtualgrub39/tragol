@@ -1,21 +1,27 @@
 # ------------- LEXING ------------- #
 
 (def- trivial-toks
-  {":"   :colon      ";"   :semicolon   "," :comma
-   "="   :equals     "("   :left-paren  ")" :right-paren
-   "\\/" :logical-or "/\\" :logical-and "[" :left-bracket
-   "]"   :right-bracket "+" :plus "-" :minus "?=" :compare
-   "(+)" :logical-xor "&" :addrof})
+  {":"   :colon         ";"   :semicolon   ","  :comma
+   "="   :equals        "("   :left-paren  ")"  :right-paren
+   "\\/" :logical-or    "/\\" :logical-and "["  :left-bracket
+   "]"   :right-bracket "+"   :plus        "-"  :minus
+   "(+)" :logical-xor   "&"   :addrof      "<>" :not-equals
+   "<"   :less-than     ">"   :more-than})
 
 (def- keywords
-  {"proc"    :kw-proc    "is"     :kw-is
-   "begin"   :kw-begin   "end"    :kw-end
-   "set"     :kw-set     "returns" :kw-returns
-   "byte"    :kw-byte    "address" :kw-address
-   "program" :kw-program "at"     :kw-at
-   "into"    :kw-into    "call"   :kw-call
-   "return"  :kw-return   "of"    :kw-of
-   "extern"  :kw-extern})
+  {"proc"    :kw-proc    "is"        :kw-is
+   "begin"   :kw-begin   "end"       :kw-end
+   "set"     :kw-set     "returns"   :kw-returns
+   "byte"    :kw-byte    "address"   :kw-address
+   "program" :kw-program "at"        :kw-at
+   "into"    :kw-into    "call"      :kw-call
+   "return"  :kw-return  "of"        :kw-of
+   "extern"  :kw-extern  "if"        :kw-if
+   "then"    :kw-then    "else"      :kw-else
+   "elsif"   :kw-else-if "while"     :kw-while
+   "do"      :kw-do      "break"     :kw-break
+   "next"    :kw-next    "increment" :kw-increment
+   "loop"    :kw-loop})
 
 (def- punct-strings (sort-by |(- (length $)) (keys trivial-toks)))
 
@@ -112,6 +118,12 @@
   {:logical-or  {:bp 10 :op :or}   # weakest
    :logical-xor {:bp 15 :op :xor}
    :logical-and {:bp 20 :op :and}
+   :less-than   {:bp 30 :op :lt}
+   :less-equals {:bp 30 :op :lte}
+   :more-than   {:bp 30 :op :gt}
+   :more-equals {:bp 30 :op :gte}
+   :equals      {:bp 30 :op :equ}
+   :not-equals  {:bp 30 :op :nequ}
    :plus        {:bp 40 :op :add}
    :minus       {:bp 40 :op :sub}}) # strongest
 
@@ -159,29 +171,76 @@
   (expect :semicolon)
   @{:kind :set :lvalue lvalue :rvalue rvalue})
 
-(defn- parse-stmt-return []
-  (expect :kw-return)
-  (expect :semicolon)
-  @{:kind :return})
-
 (defn- parse-stmt-call []
   (expect :kw-call)
   (def target (parse-ident))
-  (def args (parse-list parse-expr :comma))
+  (def args (if (at? :left-paren) (parse-list parse-expr :comma) @[]))
   (def into (if (accept :kw-into) (parse-list parse-ident :comma) @[]))
   (expect :semicolon)
   @{:kind :call :target target :args args :into into})
 
-(defn- parse-stmts []
+(var- parse-stmts nil)
+
+(defn- parse-clause []
+  (def cnd (parse-expr))
+  (expect :kw-then)
+  @{:cond cnd :body (parse-stmts)})
+
+(defn- parse-stmt-if []
+  (expect :kw-if)
+  (def clauses @[(parse-clause)])
+  (while (accept :kw-else-if)
+    (array/push clauses (parse-clause)))
+  (def else-body (if (accept :kw-else) (parse-stmts) @[]))
+  (expect :kw-end)
+  (expect :kw-if)
+  (expect :semicolon)
+  @{:kind :if :clauses clauses :else else-body})
+
+(defn- parse-stmt-while []
+  (expect :kw-while)
+  (def cnd (parse-expr))
+  (expect :kw-do)
+  (def body (parse-stmts))
+  (expect :kw-end)
+  (expect :kw-while)
+  (expect :semicolon)
+  @{:kind :while :cond cnd :body body})
+
+(defn- parse-stmt-loop []
+  (expect :kw-loop)
+  (def body (parse-stmts))
+  (expect :kw-end)
+  (expect :kw-loop)
+  (expect :semicolon)
+  @{:kind :loop :body body})
+
+(defn parse-stmt-trivial [kw kind]
+  (expect kw)
+  (expect :semicolon)
+  @{:kind kind})
+
+(defn parse-stmt-increment []
+  (expect :kw-increment)
+  (def what (parse-expr))
+  @{:kind :increment :what what})
+
+(set parse-stmts (fn []
   (def stmts @[])
-  (while (not (at? :kw-end))
+  (while (not (or (at? :kw-end) (at? :kw-else-if) (at? :kw-else)))
     (array/push stmts
                 (case (kind)
                   :kw-set    (parse-stmt-set)
-                  :kw-return (parse-stmt-return)
                   :kw-call   (parse-stmt-call)
+                  :kw-if     (parse-stmt-if)
+                  :kw-while  (parse-stmt-while)
+                  :kw-return (parse-stmt-trivial :kw-return :return)
+                  :kw-break  (parse-stmt-trivial :kw-break :break)
+                  :kw-next   (parse-stmt-trivial :kw-next :next)
+                  :kw-increment (parse-stmt-increment)
+                  :kw-loop (parse-stmt-loop)
                   (fail "statement"))))
-  stmts)
+  stmts))
 
 (defn- parse-proc []
   (expect :kw-proc)
@@ -243,12 +302,6 @@
 
 # ------------- TYPE CHECKING & ANNOTATION ------------- #
 
-(defn assignable? [expr]
-  (case (expr :kind)
-    :ident true
-    :deref-ident true
-    false))
-
 (defn new-scope [parent] @{:names @{} :parent parent})
 
 (defn lookup [scope name]
@@ -271,152 +324,201 @@
 (defn declare-all [scope decls]
   (each decl decls (declare scope decl)))
 
-(var expect-expr-type nil)
+(def- value-ops [:add :sub]) # operators producing a value
+(def- comparison-ops [:equ :neq :lt :le :gt :ge]) # *exclusive* condition operators
 
-(defn infer-expr-type [scope expr]
+(defn check-value-op [expr]
+  (def op (expr :op))
+
+  (cond
+    (has-value? comparison-ops op)
+    (errorf "Comparison `%V` is a condition and cannot be used as a value" op)
+
+    (not (has-value? value-ops op))
+    (errorf "Unknown operator `%V`" op)))
+
+(defn assignable? [expr]
+  (case (expr :kind)
+    :ident true
+    :deref-ident true
+    false))
+
+(var expect-expr-type nil) # expr, type -> whether type matches
+(var infer-expr-type nil)  # expr -> its type, or nil
+(var operand-type nil)     # binop -> common type of lhs,rhs, or nil
+
+(set infer-expr-type (fn [scope expr]
   (case (expr :kind)
     :ident
-    (let [name (expr :value)
-          decl (lookup scope name)]
-      (unless decl
-        (errorf "Name `%s` was not declared" name))
+    (let [decl (resolve scope expr)]
       (unless (= (decl :kind) :var)
-        (errorf "Tried to use `%s` as a variable" name))
-      (put expr :decl decl)
+        (errorf "Tried to use `%s` as a variable" (expr :value)))
       (put expr :type (decl :type))
       (decl :type))
 
     :num
-    (errorf "Cannot infer type of number literal `%q`" (expr :value))
+    nil
 
     :binop
-    (let [lhs-type (infer-expr-type scope (expr :lhs))
-          rhs-type (infer-expr-type scope (expr :rhs))]
-      (unless (= lhs-type rhs-type)
-        (errorf "Type missmatch in `%q`: %V vs %V" expr lhs-type rhs-type))
-      (put expr :type lhs-type)
-      lhs-type)
+
+    (do
+      (check-value-op expr)
+      (def typ (operand-type scope expr))
+      (when typ (put expr :type typ))
+      typ)
 
     :deref-ident
-    (let [what (expr :what)
-          idx  (expr :idx)]
+    (let [what (expr :what)]
       (unless (= (what :kind) :ident)
         (errorf "Can only index an identifier for now"))
+      (expect-expr-type scope (expr :idx) :byte)
       (def decl (resolve scope what))
-      (if (= (idx :kind) :num)
-        (do
-          (unless (((type-info :byte) :fits?) (idx :value))
-            (errorf "Array index %d doesn't fit in :byte" (idx :value)))
-          (put idx :type :byte))
-        (let [idx-type (expect-expr-type scope idx :byte)]
-          (unless (= :byte idx-type)
-            (errorf "Array index must be :byte, got %V" idx-type))))
-      (case (decl :kind)
-        :array
-        (do
-          (put expr :type (decl :type))
-          (decl :type))
-        :var
-        (if (= (decl :type) :address)
-          (do
-            (put expr :type :byte)
-            :byte)
-          (errorf "Cannot index value of type %V" (decl :type)))
-        (errorf "Cannot index value of kind %V" (decl :kind))))
+      (def typ
+        (case (decl :kind)
+          :array (decl :type)
+          :var   (if (= (decl :type) :address)
+                   :byte
+                   (errorf "Cannot index value of type %V" (decl :type)))
+          (errorf "Cannot index value of kind %V" (decl :kind))))
+      (put expr :type typ)
+      typ)
 
     :addrof
-    (do
-      (def what (expr :what))
+    (let [what (expr :what)]
       (unless (= (what :kind) :ident)
         (errorf "Can only take the address of an identifier for now"))
       (resolve scope what)
       (put expr :type :address)
       :address)
 
-    (errorf "Cannot infer type of expression `%q`" expr)))
+    (errorf "Cannot infer type of expression `%q`" expr))))
 
-(def- typed-binops {:add true :sub true})  # ops that codegen actually supports
+(set operand-type
+     (fn [scope binop]
+       (def lhs (binop :lhs))
+       (def rhs (binop :rhs))
+       (def lhs-type (infer-expr-type scope lhs))
+       (def rhs-type (infer-expr-type scope rhs))
+       (cond
+         (and lhs-type rhs-type)
+         (do
+           (unless (= lhs-type rhs-type)
+             (errorf "Type missmatch for operator %V: %V vs %V"
+                     (binop :op) lhs-type rhs-type))
+           lhs-type)
 
-(defn expect-binop-type [scope expr expected-type]
-  (unless (typed-binops (expr :op))
-    (errorf "Operator %V is not supported yet" (expr :op)))
-  (expect-expr-type scope (expr :lhs) expected-type)
-  (expect-expr-type scope (expr :rhs) expected-type)
-  (put expr :type expected-type)
-  expected-type)
+         lhs-type (do (expect-expr-type scope rhs lhs-type) lhs-type)
+         rhs-type (do (expect-expr-type scope lhs rhs-type) rhs-type)
+
+         nil)))
 
 (set expect-expr-type (fn [scope expr expected-type]
   (case (expr :kind)
-    :ident
-    (let [actual-type (infer-expr-type scope expr)]
-      (unless (= expected-type actual-type)
-        (errorf "Type missmatch for `%s`: expected %V, got %V" (expr :value) expected-type actual-type))
-      actual-type)
-
     :num
     (do
-      (unless (type-info expected-type)
+      (def info (type-info expected-type))
+      (unless info
         (errorf "Internal: expected-type is %q, not a known type" expected-type))
-      (unless (((type-info expected-type) :fits?) (expr :value))
+      (unless ((info :fits?) (expr :value))
         (errorf "Value %d doesn't fit in type %V" (expr :value) expected-type))
       (put expr :type expected-type)
       expected-type)
 
     :binop
-    (expect-binop-type scope expr expected-type)
+    (do
+      (check-value-op expr)
+      (expect-expr-type scope (expr :lhs) expected-type)
+      (expect-expr-type scope (expr :rhs) expected-type)
+      (put expr :type expected-type)
+      expected-type)
 
-    :deref-ident
     (let [actual-type (infer-expr-type scope expr)]
       (unless (= expected-type actual-type)
         (errorf "Type missmatch: expected %V, got %V" expected-type actual-type))
       actual-type)
 
-    :addrof
-    (let [actual-type (infer-expr-type scope expr)]
-      (unless (= expected-type actual-type)
-        (errorf "Type missmatch: expected %V, got %V" expected-type actual-type))
-      actual-type)
+    # (errorf "Cannot type-check expression `%q`" expr)
+    )))
 
-    (errorf "Cannot type-check expression `%q`" expr))))
+(defn expect-lvalue-type [scope expr expected-type]
+  (unless (assignable? expr)
+    (errorf "Expression `%q` is not a valid lvalue" expr))
+  (def actual-type (infer-expr-type scope expr))
+  (unless (= actual-type expected-type)
+    (errorf "Expected lvalue of type %V, got %V" expected-type actual-type)))
+
+(defn check-cond [scope expr]
+  (unless (= (expr :kind) :binop)
+    (errorf "Expected a condition, got `%q`" expr))
+  
+  (def op (expr :op))
+  (cond
+    (or (= op :and) (= op :or)) # joins two conditions
+    (do
+      (check-cond scope (expr :lhs))
+      (check-cond scope (expr :rhs)))
+    
+    (has-value? comparison-ops op)
+    (do
+      (def typ (operand-type scope expr))
+      (unless typ
+        (errorf "Cannot determine the type of `%q`: both sides are constants" expr))
+      (put expr :operand-type typ))
+    
+    (errorf "Expected a condition, got arithmetic operator `%V`" op))
+  (put expr :type :cond))
 
 (defn verify-arity [what name expected got]
   (unless (= (length expected) (length got))
     (errorf "%s arity error in call to `%s`" what name)))
 
-(defn expect-lvalue-type [scope expr expected-type]
-  (unless (assignable? expr)
-    (errorf "Expression `%q` is not a valid lvalue" expr))
-
-  (let [actual-type (infer-expr-type scope expr)]
-    (unless (= actual-type expected-type)
-      (errorf "Expected lvalue of type %V, got %V"
-              expected-type actual-type))))
-
 (defn annotate-stmt [scope stmt]
   (case (stmt :kind)
-    :set (let [lvalue (stmt :lvalue)
-               ltype (infer-expr-type scope (stmt :lvalue))]
-           (unless (assignable? lvalue)
-             (errorf "Expression `%q` is not a valid lvalue" lvalue))
-           (expect-expr-type scope (stmt :rvalue) ltype))
-    :call (let [target (stmt :target)
-                callee (resolve scope target)]
-            (unless (= (callee :kind) :proc)
-              (errorf "`%q` is not a procedure" target))
+    :set
+    (let [lvalue (stmt :lvalue)]
+      (unless (assignable? lvalue)
+        (errorf "Expression `%q` is not a valid lvalue" lvalue))
+      (expect-expr-type scope (stmt :rvalue) (infer-expr-type scope lvalue)))
 
-            (verify-arity "argument" (target :name) (callee :args) (stmt :args))
-            (verify-arity "return" (target :name) (callee :returns) (stmt :into))
+    :call
+    (let [target (stmt :target)
+          name   (target :value)
+          callee (resolve scope target)
+          args   (stmt :args)
+          dests  (stmt :into)]
+      (unless (= (callee :kind) :proc)
+        (errorf "`%s` is not a procedure" name))
+      (verify-arity "argument" name (callee :args) args)
+      (verify-arity "return" name (callee :returns) dests)
+      (for i 0 (length args)
+        (expect-expr-type scope (args i) (((callee :args) i) :type)))
+      (for i 0 (length dests)
+        (expect-lvalue-type scope (dests i) (((callee :returns) i) :type))))
 
-            (for i 0 (length (stmt :args))
-              (let [arg ((stmt :args) i)
-                    expected-type (((callee :args) i) :type)]
-                (expect-expr-type scope arg expected-type)))
+    :return nil
+    :break nil
+    :next nil
 
-            (for i 0 (length (stmt :into))
-              (let [dst ((stmt :into) i)
-                    expected-type (((callee :returns) i) :type)]
-                (expect-lvalue-type scope dst expected-type))))
-    :return ()
+    :if
+    (do
+      (each clause (stmt :clauses)
+        (check-cond scope (clause :cond))
+        (each sub-stmt (clause :body)
+          (annotate-stmt scope sub-stmt)))
+      (each sub-stmt (stmt :else)
+        (annotate-stmt scope sub-stmt)))
+
+    :while
+    (do
+      (check-cond scope (stmt :cond))
+      (each sub-stmt (stmt :body)
+        (annotate-stmt scope sub-stmt)))
+
+    :loop
+    (do
+      (each sub-stmt (stmt :body)
+        (annotate-stmt scope sub-stmt)))
+
     (errorf "Unknown statement `%V`" (stmt :kind))))
 
 (defn annotate-proc [parent proc]
@@ -662,6 +764,13 @@
                            :size  max-size})))
   frames)
 
+(defn assign-raw-labels [prog]
+  (def raw-procs (filter |(= :raw ($ :convention)) (prog :procs)))
+  (each proc raw-procs
+    (each decl (proc-all-vars proc)
+      (put decl :size (decl-size decl))
+      (put decl :label (string (proc :name) "_" (decl :name))))))
+
 (defn allocate-program [prog]
   (put prog :label (prog :name))
 
@@ -673,6 +782,7 @@
     (put decl :size (decl-size decl)))
 
   (put prog :frames (allocate-shared-frames prog))
+  (assign-raw-labels prog)
   prog)
 
 # ------------- CODEGEN ------------- #
@@ -701,7 +811,10 @@
     :ident true
     false))
 
-(defn codegen [out & instr] (array/concat out instr))
+(defn codegen [out & instr]
+  (each i instr
+    (each x i (when (nil? x) (errorf "nil operand in instruction `%q`" i))))
+  (array/concat out instr))
 
 (defn emit-copy16 [out src dst]
   (codegen out [:lda :abs src]      [:sta :abs dst]
@@ -781,12 +894,12 @@
   (cond
     (and (= :array (decl :kind)) (trivial? idx))
     (codegen out [:ldy ;(operand idx)] [:sta :abs-y (decl :label)])
-    
+
     (trivial? rvalue) # doesn't need stack
     (do (emit-deref-setup out lvalue)
         (emit-expr-value out rvalue)
         (codegen out [:sta ;(deref-operand decl)]))
-    
+
     (do (codegen out [:pha :imp])
         (emit-deref-setup out lvalue)
         (codegen out [:pla :imp])
@@ -826,6 +939,7 @@
     (errorf "Cannot use `%q` as an expression of type `address`" (expr :kind))))
 
 (defn codegen-arg [out arg param]
+  # (pp [out arg param])
   (case (param :type)
     :address (emit-store-address out arg (param :label))
     :byte (do (emit-expr-value out arg)
@@ -886,12 +1000,115 @@
 
     (errorf "Cannot assign to `%q`" lvalue)))
 
+(var codegen-block nil)
+
+(var label-n 0)
+(defn fresh-label [hint]
+  (set label-n (inc label-n))
+  (string "l_" hint "_" label-n))
+
+(defn emit-cmp-jump [out op sense labl]
+  (defn j [mnemonic target] (codegen out [mnemonic :abs target]))
+  (case op
+    :equ (j (if sense :beq :bne) labl)
+    :neq (j (if sense :bne :beq) labl)
+    :lt  (j (if sense :bcc :bcs) labl)
+    :ge  (j (if sense :bcs :bcc) labl)
+    (:le :gt) # TODO: emit warning, that this is sub-optimal on 6502
+    (if (= sense (= op :le))
+      (do (j :bcc labl) (j :beq labl))
+      (let [skip (fresh-label "skip")]
+        (j :beq skip) (j :bcs labl)
+        (codegen out [:label skip])))
+    (errorf "Unknown comparison `%V`" op)))
+
+(defn emit-comparison [out expr sense labl]
+  (emit-expr-value out (expr :lhs))
+  (codegen out [:cmp ;(operand (expr :rhs))])
+  (emit-cmp-jump out (expr :op) sense labl))
+
+(defn emit-jump-if [out expr sense labl]
+  (case (expr :op)
+    :and (if sense
+           (let [skip (fresh-label "skip")]
+             (emit-jump-if out (expr :lhs) false skip)
+             (emit-jump-if out (expr :rhs) true labl)
+             (codegen out [:label skip]))
+           (do (emit-jump-if out (expr :lhs) false labl)
+               (emit-jump-if out (expr :rhs) false labl)))
+    :or (if sense
+          (do (emit-jump-if out (expr :lhs) true labl)
+              (emit-jump-if out (expr :rhs) true labl))
+          (let [skip (fresh-label "skip")]
+            (emit-jump-if out (expr :lhs) true skip)
+            (emit-jump-if out (expr :rhs) false labl)
+            (codegen out [:label skip])))
+    (emit-comparison out expr sense labl)))
+
+(defn ends-with-jump? [body]
+  (and (not (empty? body))
+       (has-value? [:return :break :next] ((last body) :kind))))
+
+(defn codegen-stmt-if [out stmt]
+  (def end (fresh-label "endif"))
+  (def last-i (dec (length (stmt :clauses))))
+  (def else-body (stmt :else))
+  (def has-else? (and else-body (not (empty? else-body))))
+  (eachp [i clause] (stmt :clauses)
+    (def nxt (fresh-label "next"))
+    (emit-jump-if out (clause :cond) false nxt)
+    (codegen-block out (clause :body))
+    (when (and (or (< i last-i) has-else?)
+               (not (ends-with-jump? (clause :body))))
+      (codegen out [:jmp :abs end])) # TODO: `BRA`? Or maybe a higher level IR, and IR optimization
+    (codegen out [:label nxt]))
+  (when has-else? (codegen-block out else-body))
+  (codegen out [:label end]))
+
+(defn codegen-stmt-while [out stmt]
+  (def top (fresh-label "while"))
+  (def end (fresh-label "endwhile"))
+  (codegen out [:label top])
+  (emit-jump-if out (stmt :cond) false end)
+  (with-dyns [:loop {:break end :next top}]
+    (codegen-block out (stmt :body)))
+  (unless (ends-with-jump? (stmt :body))
+    (codegen out [:jmp :abs top]))
+  (codegen out [:label end]))
+
+(defn codegen-stmt-break [out stmt]
+  (def looop (or (dyn :loop) (errorf "`break` outside of a loop")))
+  (codegen out [:jmp :abs (looop :break)]))
+
+(defn codegen-stmt-next [out stmt]
+  (def looop (or (dyn :loop) (errorf "`next` outside of a loop")))
+  (codegen out [:jmp :abs (looop :next)]))
+
+(defn codegen-stmt-loop [out stmt]
+  (def top (fresh-label "loop"))
+  (def end (fresh-label "endloop"))
+  (codegen out [:label top])
+  (with-dyns [:loop {:break end :next top}]
+    (codegen-block out (stmt :body)))
+  (codegen out [:jmp :abs top])
+  (codegen out [:label end]))
+
 (defn codegen-stmt [out stmt]
   (case (stmt :kind)
     :set    (codegen-stmt-set out stmt)
     :call   (codegen-stmt-call out stmt)
     :return (codegen-stmt-return out stmt)
+    :if     (codegen-stmt-if out stmt)
+    :while  (codegen-stmt-while out stmt)
+    :loop  (codegen-stmt-loop out stmt)
+    :break  (codegen-stmt-break out stmt)
+    :next   (codegen-stmt-next out stmt)
     (errorf "Cannot generate statement `%V`" (stmt :kind))))
+
+(set codegen-block
+     (fn [out body]
+       (each stmt body
+         (codegen-stmt out stmt))))
 
 (defn codegen-proc [out proc]
   (unless (proc :extern)
@@ -959,6 +1176,7 @@
   (def src (slurp (args 1)))
 
   (def program (parse-program (lex src)))
+  # (pp program)
   # (def program ast)
 
   (def passed-around   # all info codegen could ever need
@@ -1026,4 +1244,5 @@ end program;
 # TODO: complete the `pure` convention: `call` statement
 # TODO: inter-convention glue
 # TODO: `pure+y` convention
-# TODO: flow control statements
+# TODO: more flow control statements
+# TODO: flow analysis and IR optimization
