@@ -1,4 +1,4 @@
-program ifs is
+program flow is
     proc readc returns (c: byte) is extern;
     proc putc (c: byte) is extern;
 
