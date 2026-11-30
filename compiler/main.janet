@@ -19,7 +19,8 @@
      (convention/classify # assign calling conventions
       (annotate/program program)))) # typecheck, link declarations
   (def ir (codegen/program passed-around))  # emit a flat internal representation
-  (each item ir (backend/emit-directive item)))  # emit 64tass 6502 assembly
+  (each item ir (backend/emit-directive item)) # emit 64tass 6502 assembly
+  0)  
 
 # kept for debugging purposes
 (def source `program addressing is
