@@ -208,7 +208,11 @@
   (expect :kw-call)
   (def target (parse-ident))
   (def args (if (at? :left-paren) (parse-list parse-expr :comma) @[]))
-  (def into (if (accept :kw-into) (parse-list parse-ident :comma) @[]))
+  (def into (if (accept :kw-into)
+              (if (at? :left-paren)
+                (parse-list parse-ident :comma)
+                @[(parse-ident)])
+              @[]))
   (expect :semicolon)
   @{:kind :call :target target :args args :into into})
 

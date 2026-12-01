@@ -19,11 +19,11 @@ program main at $0800 is
         xyz: byte;
         zyx: byte;
     begin
-        call test (11, 22) into (xyz);
-        call awoooga (xyz) into (zyx); 
+        call test (11, 22) into xyz;
+        call awoooga (xyz) into zyx; 
     end proc;
 begin
-    call test (34, 35) into (result);
-    call awoooga (result) into (result);
+    call test (34, 35) into result;
+    call awoooga (result) into result;
     return;
 end program;
