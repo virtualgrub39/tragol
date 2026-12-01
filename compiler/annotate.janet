@@ -1,5 +1,11 @@
 (import ./type-info :as types)
 
+(defn- proc-all-vars [proc]
+  (def res (array/concat @[] (proc :args) (proc :returns)))
+  (if (proc :locals)
+    (array/concat res (proc :locals))
+    res))
+
 # ------------- TYPE CHECKING & ANNOTATION ------------- #
 
 (defn- new-scope [parent] @{:names @{} :parent parent})
@@ -60,7 +66,6 @@
                          nil
 
                          :binop
-
                          (do
                            (check-value-op expr)
                            (def typ (operand-type scope expr))
@@ -221,10 +226,49 @@
 
     (errorf "Unknown statement `%V`" (stmt :kind))))
 
+(defn- check-init-element [scope expr typ]
+  (unless (or (= (expr :kind) :num) (= (expr :kind) :addrof))
+    (errorf "Initializer must be a constant (a literal or `&name`), got `%q`" expr))
+  (expect-expr-type scope expr typ))
+
+(defn- check-init [scope decl]
+  (def init (decl :init))
+  (def name (decl :name))
+  (when (decl :extern)
+    (errorf "`%s`: extern declarations cannot have an initializer" name))
+  (when (decl :at)
+    (errorf "`%s`: `at` and initializer are exclusive (for now?)" name))
+  (case (decl :kind)
+    :array
+    (do
+      (unless (= (init :kind) :array)
+        (errorf "`%s` can only be initialized with array literal `[...]`" name))
+      (def cnt (length (init :inits)))
+      (when (and (decl :length) (not= (decl :length) cnt))
+        (errorf "`%s` has length %d but the initializer has %d elements"
+                name (decl :length) cnt))
+      (when (decl :implicit-length)
+        (put decl :length cnt))
+      (each element (init :inits)
+        (check-init-element scope element (decl :type))))
+    :var
+    (do
+      (when (= (init :kind) :array) # FIXME: will break when new var type will be added
+        (errorf "`%s` is not an array, but its initializer is an array literal" name))
+      (check-init-element scope init (decl :type)))))
+
+(defn- check-inits [scope decls]
+  (each decl decls
+    (when (decl :init) (check-init scope decl))))
+
 (defn- annotate-proc [parent proc]
   (assert (= (proc :kind) :proc))
 
   (def scope (new-scope parent))
+
+  (each d (proc-all-vars proc)
+    (when (d :init)
+      (errorf "`%s`: procedure variables cannot have initializers (for now :)" (d :name))))
 
   (when (some |($ :extern) (proc :args))
     (errorf "Procedure arguments cannot be `extern`"))
@@ -236,7 +280,7 @@
 
   (unless (proc :extern)
     (when (some |($ :extern) (proc :locals))
-      (errorf "Procedure locals cannot be `extern`"))
+      (errorf "Procedure locals cannot be `extern`")) 
     (declare-all scope (proc :locals))
     (each stmt (proc :body) (annotate-stmt scope stmt))))
 
@@ -247,6 +291,7 @@
 
   (declare-all scope (prog :globals))
   (each proc (prog :procs) (declare scope proc))
+  (check-inits scope (prog :globals))
   (each proc (prog :procs) (annotate-proc scope proc))
   (each stmt (prog :body)  (annotate-stmt scope stmt))
   prog)

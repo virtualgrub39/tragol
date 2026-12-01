@@ -21,7 +21,7 @@
    "elsif"   :kw-else-if "while"     :kw-while
    "do"      :kw-do      "break"     :kw-break
    "next"    :kw-next    "increment" :kw-increment
-   "loop"    :kw-loop})
+   "loop"    :kw-loop    "some"      :kw-some})
 
 (def- punct-strings (sort-by |(- (length $)) (keys trivial-toks)))
 
@@ -36,7 +36,11 @@
                 ,(fn [n] [:num (scan-number n)]))
      :hex (/ (capture (* "$" (some :h) (not :w)))
              ,(fn [s] [:num (scan-number (string "0x" (string/slice s 1)))]))
-     :token (/ (* ($) (+ :punct :word :hex :number)) ,(fn [p [k v]] [k v p]))
+     :char (/ (* "'" (capture (any (if-not "'" 1))) "'")
+              ,(fn [s] [:char s]))
+     :string (/ (* "\"" (capture (any (if-not "\"" 1))) "\"")
+              ,(fn [s] [:string s]))
+     :token (/ (* ($) (+ :punct :word :hex :number :char :string)) ,(fn [p [k v]] [k v p]))
      :main   (* (any (* (any :ws) :token)) (any :ws) ($))}))
 
 (defn lex [src]
@@ -90,29 +94,15 @@
           _ (expect :kw-of)
           typ (expect-type)]
       @{:kind :array :length len :type typ})
+    (accept :kw-some)
+    (let [_ (accept :kw-of)
+          typ (expect-type)]
+      @{:kind :array :implicit-length true :type typ})
     (accept :kw-extern)
     (let [typ (parse-type)]
       (put typ :extern true))
     (let [typ (expect-type)]
       @{:kind :var :type typ})))
-
-(defn- parse-typed-name []
-  (def name (expect-name))
-  (expect :colon)
-  (def typ (parse-type))
-  (put typ :name name))
-
-(defn- parse-var-decl []
-  (def v (parse-typed-name))
-  (when (accept :kw-at) (put v :at (expect-num)))
-  (expect :semicolon)
-  v)
-
-(defn- parse-var-decls []            # for proc locals
-  (def out @[])
-  (while (not (at? :kw-begin))
-    (array/push out (parse-var-decl)))
-  out)
 
 (def- binary-ops
   {:logical-or  {:bp 10 :op :or}   # weakest
@@ -131,12 +121,15 @@
   @{:kind :ident :value (expect-name)})
 
 (var- parse-deref-or-ident nil)
+(var- parse-expr-array nil)
 
 (defn parse-expr [&opt min-bp]
   (default min-bp 0)
   (var lhs
        (case (kind)
          :num        (let [t (next!)] @{:kind :num :value (t 1)})
+         :char       (let [t (next!)] @{:kind :num :value (get (t 1) 0)}) # TODO: escaping
+
          :ident      (parse-deref-or-ident)
          :left-paren (do (next!)
                          (def e (parse-expr 0))
@@ -145,6 +138,13 @@
          :addrof (do (next!)
                      (def what (parse-deref-or-ident))
                      @{:kind :addrof :what what})
+         :left-bracket (parse-expr-array)
+         :string (let [t (next!) # TODO: escaping
+                       items @[]]
+                   (each c (t 1)
+                     (array/push items @{:kind :num :value c}))
+                   @{:kind :array :inits items})
+
          (fail "expression")))
   (forever
     (def info (binary-ops (kind)))
@@ -154,14 +154,47 @@
     (set lhs @{:kind :binop :op (info :op) :lhs lhs :rhs rhs}))
   lhs)
 
-(set parse-deref-or-ident (fn []
-                            (def id (parse-ident))
-                            (if (at? :left-bracket)
-                              (do (next!)
-                                  (def idx (parse-expr 0))
-                                  (expect :right-bracket)
-                                  @{:kind :deref-ident :what id :idx idx})
-                              id)))
+(set parse-expr-array
+     (fn []
+       (expect :left-bracket)
+       (def inits @[])
+       (while (not (at? :right-bracket))
+         (def init (parse-expr))
+         (unless (at? :right-bracket) (expect :comma))
+         (array/push inits init))
+       (expect :right-bracket)
+       @{:kind :array :inits inits}))
+
+(defn- parse-typed-name []
+  (def name (expect-name))
+  (expect :colon)
+  (def typ (parse-type))
+  (put typ :name name))
+
+(defn- parse-var-decl []
+  (def v (parse-typed-name))
+  (when (accept :kw-at) (put v :at (expect-num)))
+  (when (accept :equals)
+    (def init (parse-expr))
+    (put v :init init))
+  (expect :semicolon)
+  v)
+
+(defn- parse-var-decls []            # for proc locals
+  (def out @[])
+  (while (not (at? :kw-begin))
+    (array/push out (parse-var-decl)))
+  out)
+
+(set parse-deref-or-ident
+     (fn []
+       (def id (parse-ident))
+       (if (at? :left-bracket)
+         (do (next!)
+             (def idx (parse-expr 0))
+             (expect :right-bracket)
+             @{:kind :deref-ident :what id :idx idx})
+         id)))
 
 (defn- parse-stmt-set []
   (expect :kw-set)

@@ -84,4 +84,3 @@ end program;
 # TODO: flow analysis and IR optimization
 # TODO: char literals, string literals and array literals
 # TODO: add location info to AST nodes
-

@@ -1,0 +1,14 @@
+program literals is
+    array: 3 of byte = [1, 2, '3'];
+    char: byte = 'C';
+    hex: byte = $69;
+    num: address = 2137;
+    string: some of byte = "Hello from Tragol lang!";
+    fancy_array: some of address = [
+        &array,
+        &char,
+        &hex,
+        &num,
+        666
+    ];
+begin end program;

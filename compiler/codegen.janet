@@ -4,6 +4,7 @@
 # [:label lbl] -> lbl
 # [:equ label at] -> label = at
 # [:res label size] -> label .fill size
+# [:data label items] -> label .type data
 # [instr :imp] -> instr
 # [instr :imm val] -> instr #val
 # [instr :abs val] -> instr val
@@ -329,26 +330,45 @@
     (array/concat res (proc :locals))
     res))
 
-(defn codegen-proc [out proc]
+(defn- codegen-proc [out proc]
   (unless (proc :extern)
     (when-let [at (proc :at)] (codegen out [:org at]))
     (codegen-label out proc)
     (each stmt (proc :body) (codegen-stmt out stmt))))
+
+(defn- init-directive [init]
+  (case (init :kind)
+    :num    (init :value)
+    :addrof (label-of (init :what))
+    (errorf "Internal: unchecked initializer `%q`" init)))
+
+(defn- data-directive [decl]
+  (def init (decl :init))
+  (if (= (decl :kind) :array)
+    (map init-directive (init :inits))
+    [(init-directive init)]))
 
 (defn program [prog]
   (def equates     @[]) # constants: label = value
   (def main-body   @[])
   (def procs       @[])
   (def vars        @[]) # variables: label .fill size
+  (def data        @[]) # variables with initial value
   (def fixed-procs @[]) # `proc` with `at`
 
   (codegen equates [:equ (tragolptr0 :name) (tragolptr0 :address)])
 
   (each decl (prog :globals)
     (unless (decl :extern)
-      (if (decl :at)
+      (cond
+        (decl :at)
         (codegen equates [:equ (decl :label) (decl :at)])
-        (codegen vars    [:res (decl :label) (decl :size)]))))
+
+        (decl :init)
+        (codegen data [:data (decl :label) (decl :type) (data-directive decl)])
+
+        (codegen vars [:res (decl :label) (decl :size)]))
+      ))
 
   (each proc (prog :procs)
     (each decl (proc-all-vars proc)
@@ -365,4 +385,4 @@
   (codegen main-body [:label (prog :label)])
   (each stmt (prog :body) (codegen-stmt main-body stmt))
 
-  (array/concat @[] equates main-body procs vars fixed-procs))
+  (array/concat @[] equates main-body procs vars data fixed-procs))
