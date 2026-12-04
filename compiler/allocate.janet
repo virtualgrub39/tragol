@@ -75,17 +75,17 @@
     (array/concat res (proc :locals))
     res))
 
-(defn- proc-frame-size [proc]
-  (var n 0)
-  (each decl (proc-all-vars proc)
-    (unless (decl :at)
-      (+= n ((types/info (decl :type)) :size))))
-  n)
-
 (defn- decl-size [decl]
   (case (decl :kind)
     :array (* (decl :length) ((types/info (decl :type)) :size))
     ((types/info (decl :type)) :size)))
+
+(defn- proc-frame-size [proc]
+  (var n 0)
+  (each decl (proc-all-vars proc)
+    (unless (decl :at)
+      (+= n (decl-size decl))))
+  n)
 
 (defn- assign-proc-labels [proc depth]
   (var off 0)

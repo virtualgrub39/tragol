@@ -82,5 +82,4 @@ end program;
 # TODO: `pure+y` convention
 # TODO: more flow control statements
 # TODO: flow analysis and IR optimization
-# TODO: char literals, string literals and array literals
 # TODO: add location info to AST nodes

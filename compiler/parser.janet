@@ -3,10 +3,10 @@
 (def- trivial-toks
   {":"   :colon         ";"   :semicolon   ","  :comma
    "="   :equals        "("   :left-paren  ")"  :right-paren
-   "\\/" :logical-or    "/\\" :logical-and "["  :left-bracket
+   "\\/" :bitwise-or    "/\\" :bitwise-and "["  :left-bracket
    "]"   :right-bracket "+"   :plus        "-"  :minus
-   "(+)" :logical-xor   "&"   :addrof      "<>" :not-equals
-   "<"   :less-than     ">"   :more-than})
+   "(+)" :bitwise-xor   "&"   :addrof      "<>" :not-equals
+   "<"   :less-than     ">"   :more-than   ".." :range})
 
 (def- keywords
   {"proc"    :kw-proc    "is"        :kw-is
@@ -21,7 +21,9 @@
    "elsif"   :kw-else-if "while"     :kw-while
    "do"      :kw-do      "break"     :kw-break
    "next"    :kw-next    "increment" :kw-increment
-   "loop"    :kw-loop    "some"      :kw-some})
+   "loop"    :kw-loop    "some"      :kw-some
+   "in"      :kw-in      "and"       :kw-and
+   "or"      :kw-or      "decrement" :kw-decrement})
 
 (def- punct-strings (sort-by |(- (length $)) (keys trivial-toks)))
 
@@ -104,10 +106,12 @@
     (let [typ (expect-type)]
       @{:kind :var :type typ})))
 
-(def- binary-ops
-  {:logical-or  {:bp 10 :op :or}   # weakest
-   :logical-xor {:bp 15 :op :xor}
-   :logical-and {:bp 20 :op :and}
+(def- binary-ops 
+  {:kw-or       {:bp 3  :op :cond-or} 
+   :kw-and      {:bp 5  :op :cond-and}
+   :bitwise-or  {:bp 10 :op :or}
+   :bitwise-xor {:bp 15 :op :xor}
+   :bitwise-and {:bp 20 :op :and}
    :less-than   {:bp 30 :op :lt}
    :less-equals {:bp 30 :op :lte}
    :more-than   {:bp 30 :op :gt}
@@ -115,7 +119,8 @@
    :equals      {:bp 30 :op :equ}
    :not-equals  {:bp 30 :op :nequ}
    :plus        {:bp 40 :op :add}
-   :minus       {:bp 40 :op :sub}}) # strongest
+   :minus       {:bp 40 :op :sub}})
+(def- in-bp 30) # same as comparison
 
 (defn- parse-ident []
   @{:kind :ident :value (expect-name)})
@@ -148,10 +153,22 @@
          (fail "expression")))
   (forever
     (def info (binary-ops (kind)))
-    (when (or (nil? info) (< (info :bp) min-bp)) (break))
-    (next!)
-    (def rhs (parse-expr (+ (info :bp) 1)))
-    (set lhs @{:kind :binop :op (info :op) :lhs lhs :rhs rhs}))
+    (cond
+      (and (at? :kw-in) (<= min-bp in-bp))
+      (do
+        (next!)
+        (def lo (parse-expr (+ in-bp 1)))
+        (expect :range)
+        (def hi (parse-expr (+ in-bp 1)))
+        (set lhs @{:kind :in :what lhs :lo lo :hi hi}))
+
+      (and info (>= (info :bp) min-bp))
+      (do
+        (next!)
+        (def rhs (parse-expr (+ (info :bp) 1)))
+        (set lhs @{:kind :binop :op (info :op) :lhs lhs :rhs rhs}))
+
+      (break)))
   lhs)
 
 (set parse-expr-array
@@ -197,7 +214,7 @@
          id)))
 
 (defn- parse-stmt-set []
-  (expect :kw-set)
+  (accept :kw-set)
   (def lvalue (parse-deref-or-ident))
   (expect :equals)
   (def rvalue (parse-expr))
@@ -260,7 +277,14 @@
 (defn parse-stmt-increment []
   (expect :kw-increment)
   (def what (parse-expr))
+  (expect :semicolon)
   @{:kind :increment :what what})
+
+(defn parse-stmt-decrement []
+  (expect :kw-decrement)
+  (def what (parse-expr))
+  (expect :semicolon)
+  @{:kind :decrement :what what})
 
 (set parse-stmts (fn []
                    (def stmts @[])
@@ -275,8 +299,12 @@
                                    :kw-break  (parse-stmt-trivial :kw-break :break)
                                    :kw-next   (parse-stmt-trivial :kw-next :next)
                                    :kw-increment (parse-stmt-increment)
+                                   :kw-decrement (parse-stmt-decrement)
                                    :kw-loop (parse-stmt-loop)
-                                   (fail "statement"))))
+                                   (cond
+                                     (and (at? :ident) (not (keywords ((peek) 1))))
+                                     (parse-stmt-set)
+                                     (fail "statement")))))
                    stmts))
 
 (defn- parse-proc []

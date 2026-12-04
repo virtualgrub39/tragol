@@ -61,9 +61,13 @@
   (codegen out [:sec :imp])
   (codegen out [:sbc ;operands]))
 
+(defn codegen-and [out operands]
+  (codegen out [:and ;operands]))
+
 (def binops
   {:add {:gen codegen-add :commutative true}
-   :sub {:gen codegen-sub :commutative false}})
+   :sub {:gen codegen-sub :commutative false}
+   :and {:gen codegen-and :commutative true}})
 
 (var emit-expr-value nil)
 
@@ -125,8 +129,7 @@
          # TODO: join using `trivial?`
          :ident (unless (= :A (expr :in))
                   (codegen out [:lda ;(operand expr)]))
-         :num (unless (= :A (expr :in))
-                (codegen out [:lda ;(operand expr)]))
+         :num (codegen out [:lda ;(operand expr)])
 
          :binop
          (emit-expr-value-binop out expr)
@@ -221,14 +224,14 @@
   (set label-n (inc label-n))
   (string "l_" hint "_" label-n))
 
-(defn emit-cmp-jump [out op sense labl]
+(defn- emit-cmp-jump [out op sense labl]
   (defn j [mnemonic target] (codegen out [mnemonic :abs target]))
-  (case op
+  (case (if (or (= op :le) (= op :gt)) :le-gt op)
     :equ (j (if sense :beq :bne) labl)
     :neq (j (if sense :bne :beq) labl)
     :lt  (j (if sense :bcc :bcs) labl)
     :ge  (j (if sense :bcs :bcc) labl)
-    (:le :gt) # TODO: emit warning, that this is sub-optimal on 6502
+    :le-gt
     (if (= sense (= op :le))
       (do (j :bcc labl) (j :beq labl))
       (let [skip (fresh-label "skip")]
@@ -237,26 +240,45 @@
     (errorf "Unknown comparison `%V`" op)))
 
 (defn emit-comparison [out expr sense labl]
-  (emit-expr-value out (expr :lhs))
-  (codegen out [:cmp ;(operand (expr :rhs))])
-  (emit-cmp-jump out (expr :op) sense labl))
+  (case (expr :kind)
+    :binop
+    (do
+      (emit-expr-value out (expr :lhs))
+      (codegen out [:cmp ;(operand (expr :rhs))])
+      (emit-cmp-jump out (expr :op) sense labl))
+    :in
+    (if sense # FIXME: ugly ass code
+      (let [skip (fresh-label "not_in")]
+        (emit-expr-value out (expr :what))
+        (codegen out [:cmp ;(operand (expr :lo))])
+        (emit-cmp-jump out :lt true skip)
+        (codegen out [:cmp ;(operand (expr :hi))])
+        (emit-cmp-jump out :le true labl)
+        (codegen out [:label skip]))
+      (do
+        (emit-expr-value out (expr :what))
+        (codegen out [:cmp ;(operand (expr :lo))])
+        (emit-cmp-jump out :lt true labl)
+        (codegen out [:cmp ;(operand (expr :hi))])
+        (emit-cmp-jump out :gt true labl)))
+    (errorf "Unknown comparison expression `%V`" (expr :kind))))
 
 (defn emit-jump-if [out expr sense labl]
   (case (expr :op)
-    :and (if sense
-           (let [skip (fresh-label "skip")]
-             (emit-jump-if out (expr :lhs) false skip)
-             (emit-jump-if out (expr :rhs) true labl)
-             (codegen out [:label skip]))
-           (do (emit-jump-if out (expr :lhs) false labl)
-               (emit-jump-if out (expr :rhs) false labl)))
-    :or (if sense
-          (do (emit-jump-if out (expr :lhs) true labl)
-              (emit-jump-if out (expr :rhs) true labl))
-          (let [skip (fresh-label "skip")]
-            (emit-jump-if out (expr :lhs) true skip)
-            (emit-jump-if out (expr :rhs) false labl)
-            (codegen out [:label skip])))
+    :cond-and (if sense
+                (let [skip (fresh-label "skip")]
+                  (emit-jump-if out (expr :lhs) false skip)
+                  (emit-jump-if out (expr :rhs) true labl)
+                  (codegen out [:label skip]))
+                (do (emit-jump-if out (expr :lhs) false labl)
+                    (emit-jump-if out (expr :rhs) false labl)))
+    :cond-or (if sense
+               (do (emit-jump-if out (expr :lhs) true labl)
+                   (emit-jump-if out (expr :rhs) true labl))
+               (let [skip (fresh-label "skip")]
+                 (emit-jump-if out (expr :lhs) true skip)
+                 (emit-jump-if out (expr :rhs) false labl)
+                 (codegen out [:label skip])))
     (emit-comparison out expr sense labl)))
 
 (defn ends-with-jump? [body]
@@ -317,6 +339,8 @@
     :loop   (codegen-stmt-loop out stmt)
     :break  (codegen-stmt-break out stmt)
     :next   (codegen-stmt-next out stmt)
+    # :increment   (codegen-stmt-increment out stmt)
+    # :decrement   (codegen-stmt-decrement out stmt)
     (errorf "Cannot generate statement `%V`" (stmt :kind))))
 
 (set codegen-block
